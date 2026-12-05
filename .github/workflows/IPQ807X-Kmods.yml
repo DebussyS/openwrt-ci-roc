@@ -272,6 +272,21 @@ jobs:
         cd "$OPENWRT_PATH"
         JOBS="$(nproc)"
         echo "source: $(git rev-parse HEAD)  threads: $JOBS"
+        # 恢复来的工具链缓存要配合时间戳刷新才起作用。构建系统只看两个"聚合时间戳"是否比源码目录新：
+        # staging_dir/host/stamp/.tools_compile* 和 staging_dir/toolchain-*/stamp/.toolchain_compile。
+        # 刚检出的源码一定比缓存里的时间戳新，不刷新就会整套重编(而 build_dir 不在缓存里，等于从零编)。
+        # 先刷新各组件的时间戳，最后刷新聚合时间戳。
+        if [ -d staging_dir/host/stamp ]; then
+          find staging_dir/host/stamp -maxdepth 1 -type f ! -name '.tools_compile*' -exec touch {} +
+          find staging_dir/host/stamp -maxdepth 1 -type f -name '.tools_compile*' -exec touch {} +
+          echo "host tools restored: $(ls -A staging_dir/host/stamp | grep -c -v '^\.tools_') component stamps"
+        fi
+        for ts in staging_dir/toolchain-*/stamp; do
+          [ -d "$ts" ] || continue
+          find "$ts" -maxdepth 1 -type f ! -name '.toolchain_compile*' -exec touch {} +
+          find "$ts" -maxdepth 1 -type f -name '.toolchain_compile*' -exec touch {} +
+          echo "toolchain restored: $(dirname "$ts") ($(ls -A "$ts" | tr '\n' ' '))"
+        done
         make -j"$JOBS" tools/install
         make -j"$JOBS" toolchain/install
         # 本步骤运行在 bash -e -o pipefail 下：可能"没有输出"的 grep/diff/ls 管道都要显式兜住
@@ -286,11 +301,25 @@ jobs:
         }
         # 校验 3 用：把一份原始内核配置交给内核自己的 Kconfig(olddefconfig)求值，得到"实际生效的配置"。
         # 只用主机工具和交叉 gcc 的版本探测，不产生目标代码；KCONFIG_CONFIG 指向单独的文件，不动内核树里的 .config
-        XGCC="$(ls staging_dir/toolchain-*/bin/aarch64_openwrt_linux_musl-gcc 2>/dev/null | head -n 1 || true)"
-        [ -n "$XGCC" ] || { echo "::error::aarch64 cross gcc not found under staging_dir/toolchain-*"; exit 1; }
+        # 交叉编译器的前缀写在工具链目录的 info.mk 里(TARGET_CROSS)，读它，不要按印象猜：
+        # 本机是 aarch64-openwrt-linux-musl-gcc(带横线)，下划线形式只是 configure 用的 triplet。
+        TDIR="$(ls -d staging_dir/toolchain-* 2>/dev/null | head -n 1 || true)"
+        XCROSS="$(sed -n 's/^TARGET_CROSS=//p' "$TDIR/info.mk" 2>/dev/null | head -n 1 || true)"
+        if [ -z "$TDIR" ] || [ -z "$XCROSS" ] || [ ! -x "$TDIR/bin/${XCROSS}gcc" ]; then
+          echo "::error::cross gcc not found: toolchain dir '${TDIR:-none}', TARGET_CROSS from info.mk '${XCROSS:-none}'"
+          {
+            if [ -d staging_dir ]; then ls -A staging_dir | sed 's/^/staging_dir: /'; fi
+            if [ -n "$TDIR" ]; then echo "toolchain dir contents:"; ls -A "$TDIR" "$TDIR/bin" | head -n 30; fi
+          } 2>&1 | sed 's/^/  /' || true
+          exit 1
+        fi
+        CROSS="$PWD/$TDIR/bin/$XCROSS"
+        "$CROSS"gcc --version | head -n 1
         normalize() {
           cp "$1" "$2"
-          make -C "$KDIR" ARCH=arm64 CROSS_COMPILE="$PWD/${XGCC%-gcc}-" KCONFIG_CONFIG="$2" olddefconfig > "$2.log" 2>&1 || {
+          # 与构建系统自己配置内核时一样：主机工具目录排在 PATH 最前(flex/bison 用 staging_dir 里的版本)，交叉编译器用 info.mk 里的前缀
+          PATH="$PWD/staging_dir/host/bin:$PATH" \
+            make -C "$KDIR" ARCH=arm64 CROSS_COMPILE="$CROSS" KCONFIG_CONFIG="$2" olddefconfig > "$2.log" 2>&1 || {
             tail -n 40 "$2.log"
             echo "::error::make olddefconfig failed (needed to evaluate the effective kernel config)"
             exit 1
