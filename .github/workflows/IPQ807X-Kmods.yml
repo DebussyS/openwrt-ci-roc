@@ -9,6 +9,13 @@ name: IPQ807X-Kmods
 #       - 多选出来的 kmod 会改变内核配置从而改变标识，因此把 kmod 的依赖改写成路由器现有的标识(kernel_id)。
 #       路由器上查看内核标识：  awk '/^P:kernel$/{getline;print}' /lib/apk/db/installed
 # 本工作流不跑 Roc-script.sh、不编译普通软件包，只构建 tools → toolchain → 内核 → 全部已选中的 kmod。
+#
+# 两道硬校验(填了 kernel_id 时才做；任一不过就直接失败，不出包)：
+#   1. 基线身份：先用"不加额外 kmod 的固件配置"只做内核配置，得到的内核标识必须等于路由器的 kernel_id。
+#      不相等说明源码/feeds/设备配置与路由器那版固件已经对不上，这次编出的任何 kmod 都不能用。
+#   2. 只增模块：加了额外 kmod 之后，内核配置相对基线只允许新增 "=m" 的行(见 ALLOW_FORCED_Y 的例外)。
+#      有些 kmod 会把布尔内核选项强制打开(例如 kmod-nft-netdev 的 CONFIG_NETFILTER_EGRESS=y)，那会改变
+#      内核内置结构体的布局，让同一次构建出来的所有模块都与路由器上正在运行的内核不兼容。这类 kmod 不能选。
 
 on:
   workflow_dispatch:
@@ -32,7 +39,24 @@ on:
         description: "目标固件里没有、需要额外编出来的 kmod(空格分隔)"
         required: false
         type: string
-        default: "kmod-tcp-bbr kmod-sched"
+        # 上游 Release 没带、对这台路由器通用且不会改动内核内置代码的 kmod：
+        #   TCP/队列  tcp-bbr tcp-hybla tcp-scalable sched sched-cake netem 及常用 sch/act
+        #   诊断      inet-diag 等四个 *-diag(ss 用)、ikconfig(/proc/config.gz)、pktgen、netconsole
+        #   常用网络  tun veth，nft 的 connlimit/queue/dup-inet/bridge
+        #   VPN       ipsec4/6、xfrm-interface、nft-xfrm、pppol2tp(依赖的加密模块会一并编出)
+        #   存储      fuse loop
+        # 故意不选：nft-netdev / br-netfilter / nft-compat / sched-connmark 等(强制打开布尔选项或拉入 legacy iptables)，
+        #           fs-cifs / fs-nfs(依赖里强制 FSCACHE=y，编出的模块在路由器上加载不了)，ksmbd(同一条依赖链)。
+        default: >-
+          kmod-tcp-bbr kmod-tcp-hybla kmod-tcp-scalable
+          kmod-sched kmod-sched-cake kmod-netem kmod-sched-act-police kmod-sched-act-sample
+          kmod-sched-act-vlan kmod-sched-pie kmod-sched-fq-pie kmod-sched-prio kmod-sched-red
+          kmod-sched-drr kmod-sched-skbprio kmod-sched-flower kmod-sched-mqprio kmod-sched-mqprio-common
+          kmod-inet-diag kmod-netlink-diag kmod-unix-diag kmod-packet-diag kmod-ikconfig
+          kmod-pktgen kmod-netconsole
+          kmod-tun kmod-veth kmod-nft-connlimit kmod-nft-queue kmod-nft-dup-inet kmod-nft-bridge
+          kmod-ipsec kmod-ipsec4 kmod-ipsec6 kmod-xfrm-interface kmod-nft-xfrm kmod-pppol2tp
+          kmod-fuse kmod-loop
 
 permissions:
   contents: read
@@ -152,9 +176,10 @@ jobs:
         KERNEL_ID: ${{ inputs.kernel_id }}
       run: |
         [ -f "$GITHUB_WORKSPACE/$CONFIG_FILE" ] || { echo "::error::config file not found: $CONFIG_FILE"; exit 1; }
+        [ -n "$EXTRA_KMODS" ] || { echo "::error::extra_kmods is empty"; exit 1; }
         cd "$OPENWRT_PATH"
         cp "$GITHUB_WORKSPACE/$CONFIG_FILE" .config
-        make defconfig > /dev/null 2>&1
+        make defconfig > /tmp/defconfig.log 2>&1 || { tail -n 40 /tmp/defconfig.log; exit 1; }
         # 与固件工作流相同的拼接顺序：设备配置在前，General.config 在后
         {
           cat "$GITHUB_WORKSPACE/$CONFIG_FILE"
@@ -183,6 +208,8 @@ jobs:
         fi
         echo "selected kernel-bound packages: $(grep -c -E '^CONFIG_PACKAGE_kmod-[A-Za-z0-9_.+-]+=[my]' .config)"
         echo "kernel id written into kmod deps: ${KERNEL_ID:-<unchanged>}"
+        # 展开后的完整配置留给"编译"一步：那里先回到基线配置做身份校验，再换回它
+        cp .config /tmp/config.extras
 
     - name: Generate Cache Keys(生成缓存键)
       env:
@@ -224,12 +251,74 @@ jobs:
 
     - name: Build Kernel Modules(编译内核与 kmod)
       timeout-minutes: 240
+      env:
+        CONFIG_FILE: ${{ inputs.config_file }}
+        KERNEL_ID: ${{ inputs.kernel_id }}
       run: |
         cd "$OPENWRT_PATH"
         JOBS="$(nproc)"
         echo "source: $(git rev-parse HEAD)  threads: $JOBS"
         make -j"$JOBS" tools/install
         make -j"$JOBS" toolchain/install
+        # 本步骤运行在 bash -e -o pipefail 下：可能"没有输出"的 grep/diff/ls 管道都要显式兜住
+        kdir() { ls -d build_dir/target-*/linux-*/linux-* | head -n 1; }
+        # 只做内核的打补丁 + 生成配置(不编译内核本体)，用来读出"这份配置对应的内核标识"
+        configure_kernel() {
+          make -j"$JOBS" target/linux/dtb > "$1" 2>&1 || {
+            tail -n 60 "$1"
+            echo "::error::failed to configure the kernel (target/linux/dtb)"
+            exit 1
+          }
+        }
+        if [ -n "$KERNEL_ID" ]; then
+          # 校验 1：基线身份。设备配置 + General.config，不加任何额外 kmod，与固件工作流的拼接顺序一致
+          cat "$GITHUB_WORKSPACE/$CONFIG_FILE" "$GITHUB_WORKSPACE/$GENERAL_CONFIG_FILE" > .config
+          make defconfig > /tmp/defconfig-base.log 2>&1 || { tail -n 40 /tmp/defconfig-base.log; exit 1; }
+          configure_kernel /tmp/dtb-base.log
+          KDIR="$(kdir)"
+          BASE_ID="$(cat "$KDIR/.vermagic")"
+          cp "$KDIR/.config.set" /tmp/config.set.base
+          echo "base kernel identity (firmware config, no extra kmods): $BASE_ID"
+          echo "router kernel id                                    : $KERNEL_ID"
+          [ "$BASE_ID" = "$KERNEL_ID" ] || {
+            echo "::error::kernel identity mismatch: this source + feeds + device config no longer reproduces the router's kernel. kmods from this build must not be installed."
+            exit 1
+          }
+        fi
+        cp /tmp/config.extras .config
+        configure_kernel /tmp/dtb-extra.log
+        KDIR="$(kdir)"
+        EXTRA_ID="$(cat "$KDIR/.vermagic")"
+        echo "kernel identity with extra kmods: $EXTRA_ID"
+        if [ -n "$KERNEL_ID" ]; then
+          # 校验 2：相对基线只允许新增 "=m" 的模块。
+          # 例外的布尔项：IKCONFIG_PROC 只影响 configs.ko 自己；TEXTSEARCH 只新增一个内置的 lib(路由器内核里没有它，
+          # 所以依赖它的 em_text.ko 在路由器上加载不了，但不影响其它模块)。
+          printf '%s\n' 'CONFIG_IKCONFIG_PROC=y' 'CONFIG_TEXTSEARCH=y' > /tmp/allowed.y
+          [ -s /tmp/config.set.base ] && [ -s "$KDIR/.config.set" ] || {
+            echo "::error::kernel config files are missing; cannot verify"
+            exit 1
+          }
+          diff /tmp/config.set.base "$KDIR/.config.set" > /tmp/config.set.diff || true
+          {
+            # 新增行必须是 "CONFIG_X=m"(或白名单里的例外)
+            sed -n 's/^> //p' /tmp/config.set.diff | grep -v -E '^CONFIG_[A-Z0-9_]+=m$' | grep -v -x -F -f /tmp/allowed.y | sed 's/^/added line: /' || true
+            # 被删掉的行只能是被新值替换掉的 "# CONFIG_X is not set"
+            sed -n 's/^< //p' /tmp/config.set.diff | grep -v -E '^# CONFIG_[A-Z0-9_]+ is not set$' | sed 's/^/removed line: /' || true
+            sed -n 's/^> //p' /tmp/config.set.diff | grep -E '^CONFIG_[A-Z0-9_]+=' | sed 's/=.*//' | sort -u > /tmp/added.names || true
+            sed -n 's/^< # \(CONFIG_[A-Z0-9_]*\) is not set$/\1/p' /tmp/config.set.diff | sort -u > /tmp/removed.names
+            comm -23 /tmp/removed.names /tmp/added.names | sed 's/^/turned off: /' || true
+          } > /tmp/bad.changes
+          echo "added kernel config lines: $(grep -c '^> ' /tmp/config.set.diff || true)   removed: $(grep -c '^< ' /tmp/config.set.diff || true)"
+          sed -n 's/^> /  /p' /tmp/config.set.diff
+          if [ -s /tmp/bad.changes ]; then
+            echo "unexpected kernel config changes:"
+            sed 's/^/  /' /tmp/bad.changes
+            echo "::error::the extra kmods change built-in kernel options (not just adding modules). Remove the responsible kmod from extra_kmods."
+            exit 1
+          fi
+          cp /tmp/config.set.diff /tmp/kmods-config.diff
+        fi
         # 内核本体 + 树内全部 kmod。先单独跑完，后面的 kmod 都以它为编译基础
         make -j"$JOBS" package/kernel/linux/compile
         # 其余定义了"已选中 kmod"的软件包目录：mac80211、NSS 驱动等
@@ -263,18 +352,22 @@ jobs:
         [ "$count" -gt 0 ] || { echo "::error::no kmod apk produced"; exit 1; }
         APK="$OPENWRT_PATH/staging_dir/host/bin/apk"
         [ -x "$APK" ] || { echo "::error::host apk tool missing: $APK"; exit 1; }
+        # 先把 adbdump 的输出整个读进变量再解析，避免管道里后面的命令提前退出触发 SIGPIPE(本步骤是 pipefail)；
+        # 变量也要在主 shell 里更新，所以循环不接管道，包名先写进临时文件
+        : > /tmp/kmod.names
         bad=0
         for f in "$OUT"/kmods/kmod-*.apk; do
-          dep="$("$APK" adbdump "$f" | grep -o -E ' - kernel=[^ ]+' | head -n 1 | sed 's/^ - //')"
-          if [ -n "$KERNEL_ID" ] && [ "$dep" != "kernel=$KERNEL_ID" ]; then
-            echo "::error::$(basename "$f") depends on ${dep:-<none>} instead of kernel=$KERNEL_ID"
+          dump="$("$APK" adbdump "$f")"
+          deps="$(printf '%s\n' "$dump" | grep -o 'kernel=[^ ]*' | sort -u | tr '\n' ' ' || true)"
+          if [ -n "$KERNEL_ID" ] && [ "$deps" != "kernel=$KERNEL_ID " ]; then
+            echo "::error::$(basename "$f") depends on ${deps:-<none>} instead of kernel=$KERNEL_ID"
             bad=1
           fi
+          printf '%s\n' "$dump" | awk '$1 == "name:" && !n { print $2; n = 1 }' >> /tmp/kmod.names
         done
+        sort -u /tmp/kmod.names > /tmp/kmod.built
         [ "$bad" -eq 0 ] || exit 1
-        for f in "$OUT"/kmods/kmod-*.apk; do
-          "$APK" adbdump "$f" | awk '$1 == "name:" { print $2; exit }'
-        done | sort -u > /tmp/kmod.built
+        [ -s /tmp/kmod.built ] || { echo "::error::could not read package names"; exit 1; }
         for kmod in $EXTRA_KMODS; do
           grep -q -x -F "$kmod" /tmp/kmod.built || { echo "::error::extra kmod was not built: $kmod"; exit 1; }
         done
@@ -283,24 +376,39 @@ jobs:
         real="$(cat build_dir/target-*/linux-*/linux-*/.vermagic 2>/dev/null | head -n 1)"
         SHORT="$(git rev-parse --short=7 HEAD)"
         selected="$(wc -l < /tmp/kmod.selected)"
+        newmods="$(sed -n 's/^> CONFIG_\([A-Z0-9_]*\)=m$/\1/p' /tmp/kmods-config.diff 2>/dev/null | sort -u | wc -l)"
         {
           echo "IPQ807X kernel-bound packages (kmod), built by IPQ807X-Kmods workflow"
           echo "source repo    : $REPO_URL (branch $REPO_BRANCH)"
           echo "source commit  : $(git rev-parse HEAD)"
           echo "device config  : ${{ inputs.config_file }} + $GENERAL_CONFIG_FILE"
           echo "extra kmods    : $EXTRA_KMODS"
-          echo "real identity of this build       : ${real:-unknown}"
+          if [ -n "$KERNEL_ID" ]; then
+            echo "verified       : base config reproduces kernel id $KERNEL_ID ; extra kmods only add $newmods '=m' kernel config lines (see kmods-config.diff)"
+          fi
+          echo "identity of this build (kernel + extra modules): ${real:-unknown}"
           echo "kernel id written into kmod deps  : ${KERNEL_ID:-<unchanged>}"
           echo "selected kernel-bound packages: $selected ; apk files in kmods/: $count"
           echo
           echo "Install on the router (packages of this build system are unsigned):"
           echo "  apk adbdump ./kmod-xxx.apk | grep kernel                          # check the dependency"
-          echo "  apk add --simulate --allow-untrusted ./kmod-xxx.apk              # only the kmod may be listed"
+          echo "  apk add --simulate --allow-untrusted ./kmod-xxx.apk              # only kmods may be listed, never kernel"
           echo "  apk add --allow-untrusted ./kmod-xxx.apk"
+          case " $EXTRA_KMODS " in
+            *" kmod-sched "*)
+              echo "Known limitation: em_text.ko (inside kmod-sched) needs textsearch, which the router's kernel does not have;"
+              echo "  it is the only module here that cannot be loaded on the router. Remove 'em_text' from /etc/modules.d/*sched* after installing."
+              ;;
+          esac
         } > "$OUT/BUILD-INFO.txt"
         ( cd "$OUT/kmods" && sha256sum -- *.apk > ../sha256sums )
-        tar -czf "$OUT/IPQ807X-kmods-${SHORT}.tar.gz" -C "$OUT" kmods BUILD-INFO.txt sha256sums
-        ls -la "$OUT" "$OUT/kmods" | head -40
+        if [ -f /tmp/kmods-config.diff ]; then cp /tmp/kmods-config.diff "$OUT/"; fi
+        files="kmods BUILD-INFO.txt sha256sums"
+        [ -f "$OUT/kmods-config.diff" ] && files="$files kmods-config.diff"
+        # shellcheck disable=SC2086
+        tar -czf "$OUT/IPQ807X-kmods-${SHORT}.tar.gz" -C "$OUT" $files
+        ls -la "$OUT"
+        echo "apk files in kmods/: $count"
         cat "$OUT/BUILD-INFO.txt"
         echo "artifact_name=kmods-${SHORT}" >> "$GITHUB_OUTPUT"
 
@@ -342,7 +450,8 @@ jobs:
         artifacts: artifacts/*
         body: |
           **IPQ807X 内核绑定包(kmod)，源码提交 `${{ needs.Build.outputs.short_commit }}`**
-          - 目标内核标识：`${{ inputs.kernel_id }}`（为空表示未改写依赖，以包内 BUILD-INFO.txt 为准）
+          - 目标内核标识：`${{ inputs.kernel_id }}`（为空表示既没校验也没改写依赖，以包内 BUILD-INFO.txt 为准）
+          - 填了内核标识时构建已核对两件事：不加额外 kmod 的基线配置能复现这个标识；额外 kmod 相对基线只新增了 `=m` 的内核模块配置（明细见包内 `kmods-config.diff`）。任何一项不通过都不会出包。
           - 设备配置：`${{ inputs.config_file }}`；额外编译：`${{ inputs.extra_kmods }}`
           - 固件源码：${{ env.REPO_URL }}，分支 `${{ env.REPO_BRANCH }}`
           - ${{ needs.Build.outputs.version_info }}
