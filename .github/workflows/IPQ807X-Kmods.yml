@@ -1,0 +1,357 @@
+name: IPQ807X-Kmods
+
+# 为"已经装在路由器上的那一版固件"编译内核绑定包(kmod)。
+#
+# 背景：每个 kmod 都依赖一个精确的内核标识  kernel = <内核版本>~<内核配置md5>-r<N>，
+#       标识不同 apk 就拒绝安装。标识只由"源码提交 + 设备配置"决定，所以：
+#       - repo_commit 必须与目标固件的编译提交相同(路由器: cat /etc/openwrt_release 里的 DISTRIB_REVISION)；
+#       - config_file 必须与目标固件使用的设备配置相同；
+#       - 多选出来的 kmod 会改变内核配置从而改变标识，因此把 kmod 的依赖改写成路由器现有的标识(kernel_id)。
+#       路由器上查看内核标识：  awk '/^P:kernel$/{getline;print}' /lib/apk/db/installed
+# 本工作流不跑 Roc-script.sh、不编译普通软件包，只构建 tools → toolchain → 内核 → 全部已选中的 kmod。
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_commit:
+        description: "主源码提交号(完整 40 位)，必须与目标固件的编译提交相同；留空=分支最新"
+        required: false
+        type: string
+        default: "e67aa7d1dcb2579d6d9afafca93eb39ccf9336da"
+      config_file:
+        description: "与目标固件相同的设备配置文件(决定内核配置)"
+        required: false
+        type: string
+        default: "configs/IPQ807X.config"
+      kernel_id:
+        description: "路由器现有的内核标识；留空则不改写 kmod 依赖"
+        required: false
+        type: string
+        default: "6.12.118~049f4f82f7383a905a60c93b161eb8e7-r1"
+      extra_kmods:
+        description: "目标固件里没有、需要额外编出来的 kmod(空格分隔)"
+        required: false
+        type: string
+        default: "kmod-tcp-bbr kmod-sched"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ipq807x-kmods-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GENERAL_CONFIG_FILE: configs/General.config
+  OPENWRT_PATH: /mnt/openwrt
+  REPO_BRANCH: 25.12-nss
+  REPO_URL: https://github.com/laipeng668/openwrt-6.x.git
+  TZ: Asia/Shanghai
+
+jobs:
+  Build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_name: ${{ steps.collect.outputs.artifact_name }}
+      short_commit: ${{ steps.source.outputs.short }}
+      version_info: ${{ steps.source.outputs.version_info }}
+
+    steps:
+    - name: Initialization Environment(初始化环境)
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo -E apt-get -y update
+        sudo -E apt-get -y install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+          bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
+          git gperf haveged help2man intltool jq libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+          libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libreadline-dev libfuse-dev libssl-dev libtool lrzsz \
+          genisoimage msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip libpython3-dev qemu-utils \
+          rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+        sudo -E systemctl daemon-reload
+        sudo timedatectl set-timezone "$TZ"
+
+    - name: Checkout(检出代码)
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Clone Source Code(克隆源码并固定提交)
+      id: source
+      env:
+        REPO_COMMIT: ${{ inputs.repo_commit }}
+      run: |
+        df -hT "$GITHUB_WORKSPACE"
+        sudo mkdir -p "$OPENWRT_PATH"
+        sudo chown -R "$(id -u):$(id -g)" "$OPENWRT_PATH"
+        for attempt in 1 2 3; do
+          if git clone --depth 1 -b "$REPO_BRANCH" --single-branch "$REPO_URL" "$OPENWRT_PATH"; then
+            break
+          fi
+          if [ "$attempt" -eq 3 ]; then
+            echo "Error: source clone failed after $attempt attempts" >&2
+            exit 1
+          fi
+          echo "::warning::Source clone failed (attempt $attempt/3); retrying."
+          sudo rm -rf "$OPENWRT_PATH"
+          sudo mkdir -p "$OPENWRT_PATH"
+          sudo chown -R "$(id -u):$(id -g)" "$OPENWRT_PATH"
+          sleep $((attempt * 5))
+        done
+        cd "$OPENWRT_PATH"
+        if [ -n "$REPO_COMMIT" ]; then
+          git fetch --depth 1 origin "$REPO_COMMIT"
+          git checkout --detach FETCH_HEAD
+        fi
+        VERSION_INFO="$(git show -s --date=short --format="作者: %an<br/>时间: %cd<br/>内容: %s<br/>hash: %H")"
+        COMMIT="$(git rev-parse HEAD)"
+        {
+          echo "version_info<<EOF"
+          echo "$VERSION_INFO"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+        echo "short=${COMMIT:0:7}" >> "$GITHUB_OUTPUT"
+        git log -1 --format='source commit: %H (%cd) %s' --date=iso
+
+    - name: Disable Mainland Mirrors(屏蔽大陆下载源)
+      run: |
+        cd "$OPENWRT_PATH"
+        mirror_file="scripts/projectsmirrors.json"
+        jq '
+          with_entries(
+            .value |= map(select(
+              test("^https?://(mirrors\\.tencent\\.com|mirrors\\.aliyun\\.com|mirrors\\.tuna\\.tsinghua\\.edu\\.cn|mirrors\\.ustc\\.edu\\.cn|mirror\\.iscas\\.ac\\.cn|mirror\\.nju\\.edu\\.cn)(/|$)")
+              | not
+            ))
+          )
+        ' "$mirror_file" > "$mirror_file.tmp"
+        mv "$mirror_file.tmp" "$mirror_file"
+        sed -i '/raw\.gitmirror\.com/d' scripts/download.pl
+
+    # 必须先装 feeds 再生成配置：否则 feed 里的包(含 NSS 的 kmod)的符号会被 make defconfig 丢掉，
+    # 内核配置就和固件编译时的不一致了。
+    - name: Update Feeds(更新 feeds)
+      run: |
+        cd "$OPENWRT_PATH"
+        ./scripts/feeds update -a
+        ./scripts/feeds install -a
+
+    - name: Prepare Config(生成配置并改写 kmod 依赖)
+      env:
+        CONFIG_FILE: ${{ inputs.config_file }}
+        EXTRA_KMODS: ${{ inputs.extra_kmods }}
+        KERNEL_ID: ${{ inputs.kernel_id }}
+      run: |
+        [ -f "$GITHUB_WORKSPACE/$CONFIG_FILE" ] || { echo "::error::config file not found: $CONFIG_FILE"; exit 1; }
+        cd "$OPENWRT_PATH"
+        cp "$GITHUB_WORKSPACE/$CONFIG_FILE" .config
+        make defconfig > /dev/null 2>&1
+        # 与固件工作流相同的拼接顺序：设备配置在前，General.config 在后
+        {
+          cat "$GITHUB_WORKSPACE/$CONFIG_FILE"
+          cat "$GITHUB_WORKSPACE/$GENERAL_CONFIG_FILE"
+          for kmod in $EXTRA_KMODS; do
+            echo "CONFIG_PACKAGE_$kmod=m"
+          done
+        } > .config
+        make defconfig
+        for kmod in $EXTRA_KMODS; do
+          grep -q "^CONFIG_PACKAGE_$kmod=[my]$" .config || {
+            echo "::error::kmod $kmod was not selected (unknown name or unmet dependency)"
+            exit 1
+          }
+        done
+        if [ -n "$KERNEL_ID" ]; then
+          echo "$KERNEL_ID" | grep -q -E '^[0-9]+\.[0-9]+\.[0-9]+~[0-9a-f]{32}-r[0-9]+$' || {
+            echo "::error::kernel_id has unexpected format: $KERNEL_ID"
+            exit 1
+          }
+          sed -i 's|EXTRA_DEPENDS:=kernel (=.*|EXTRA_DEPENDS:=kernel (='"$KERNEL_ID"')|' include/kernel.mk
+          grep -q "EXTRA_DEPENDS:=kernel (=$KERNEL_ID)" include/kernel.mk || {
+            echo "::error::failed to rewrite kmod dependency in include/kernel.mk (upstream format changed?)"
+            exit 1
+          }
+        fi
+        echo "selected kernel-bound packages: $(grep -c -E '^CONFIG_PACKAGE_kmod-[A-Za-z0-9_.+-]+=[my]' .config)"
+        echo "kernel id written into kmod deps: ${KERNEL_ID:-<unchanged>}"
+
+    - name: Generate Cache Keys(生成缓存键)
+      env:
+        CONFIG_FILE: ${{ inputs.config_file }}
+        CUSTOMIZATION_HASH: ${{ hashFiles('.github/workflows/IPQ807X-Kmods.yml', 'configs/General.config', inputs.config_file) }}
+      run: |
+        cd "$OPENWRT_PATH"
+        DEVICE_TARGET="$(awk -F '"' '/CONFIG_TARGET_BOARD/ {print $2; exit}' .config)"
+        DEVICE_SUBTARGET="$(awk -F '"' '/CONFIG_TARGET_SUBTARGET/ {print $2; exit}' .config)"
+        HASH="$(git rev-parse --short=7 HEAD)"
+        CONFIG_SCOPE="${CONFIG_FILE##*/}"
+        CONFIG_SCOPE="${CONFIG_SCOPE%.config}"
+        CUSTOMIZATION_HASH="${CUSTOMIZATION_HASH:0:7}"
+        CACHE_PREFIX="kmods-${RUNNER_OS}-${REPO_BRANCH}-${DEVICE_TARGET}-${DEVICE_SUBTARGET}"
+        {
+          echo "CCACHE_KEY=${CACHE_PREFIX}-ccache-${CONFIG_SCOPE}-${CUSTOMIZATION_HASH}-${HASH}"
+          echo "CCACHE_RESTORE_PREFIX=${CACHE_PREFIX}-ccache-${CONFIG_SCOPE}-${CUSTOMIZATION_HASH}-"
+          echo "CCACHE_FALLBACK_PREFIX=${CACHE_PREFIX}-ccache-"
+          echo "STAGING_KEY=${CACHE_PREFIX}-staging-${HASH}"
+        } >> "$GITHUB_ENV"
+
+    - name: Cache Ccache(缓存编译结果)
+      uses: actions/cache@v4
+      with:
+        key: ${{ env.CCACHE_KEY }}
+        restore-keys: |
+          ${{ env.CCACHE_RESTORE_PREFIX }}
+          ${{ env.CCACHE_FALLBACK_PREFIX }}
+        path: ${{ env.OPENWRT_PATH }}/.ccache
+
+    # 工具链与源码提交强绑定：只接受同一提交的缓存，不回退到别的提交
+    - name: Cache Staging Directory(缓存工具链)
+      uses: actions/cache@v4
+      with:
+        key: ${{ env.STAGING_KEY }}
+        restore-keys: |
+          ${{ env.STAGING_KEY }}
+        path: ${{ env.OPENWRT_PATH }}/staging_dir
+
+    - name: Build Kernel Modules(编译内核与 kmod)
+      timeout-minutes: 240
+      run: |
+        cd "$OPENWRT_PATH"
+        JOBS="$(nproc)"
+        echo "source: $(git rev-parse HEAD)  threads: $JOBS"
+        make -j"$JOBS" tools/install
+        make -j"$JOBS" toolchain/install
+        # 内核本体 + 树内全部 kmod。先单独跑完，后面的 kmod 都以它为编译基础
+        make -j"$JOBS" package/kernel/linux/compile
+        # 其余定义了"已选中 kmod"的软件包目录：mac80211、NSS 驱动等
+        sed -n -E 's/^CONFIG_PACKAGE_(kmod-[A-Za-z0-9_.+-]+)=[my]$/\1/p' .config | sort -u > /tmp/kmod.selected
+        awk '$1 == "Source-Makefile:" { dir=$2; sub(/\/Makefile$/, "", dir) } $1 == "Package:" { print $2 "\t" dir }' tmp/.packageinfo > /tmp/package.map
+        grep -q "package/kernel/linux" /tmp/package.map || { echo "::error::unexpected tmp/.packageinfo format"; exit 1; }
+        targets="$(awk 'NR == FNR { want[$1]=1; next } ($1 in want) && $2 != "package/kernel/linux" { print "package/" $2 "/compile" }' /tmp/kmod.selected /tmp/package.map | sort -u)"
+        echo "additional package dirs:"; echo "$targets"
+        if [ -n "$targets" ]; then
+          # shellcheck disable=SC2086
+          make -j"$JOBS" $targets
+        fi
+        echo "real kernel identity of this build (.vermagic):"
+        cat build_dir/target-*/linux-*/linux-*/.vermagic | sed 's/^/  /'
+        df -hT /mnt
+
+    - name: Collect And Verify(收集并核对依赖)
+      id: collect
+      env:
+        KERNEL_ID: ${{ inputs.kernel_id }}
+        EXTRA_KMODS: ${{ inputs.extra_kmods }}
+      run: |
+        OUT=/mnt/out
+        sudo rm -rf "$OUT"
+        sudo mkdir -p "$OUT"
+        sudo chown "$(id -u):$(id -g)" "$OUT"
+        mkdir -p "$OUT/kmods"
+        cd "$OPENWRT_PATH"
+        find bin -type f \( -name 'kmod-*.apk' -o -name 'kernel-*.apk' \) -exec cp -f {} "$OUT/kmods/" \;
+        count="$(find "$OUT/kmods" -name 'kmod-*.apk' | wc -l)"
+        [ "$count" -gt 0 ] || { echo "::error::no kmod apk produced"; exit 1; }
+        APK="$OPENWRT_PATH/staging_dir/host/bin/apk"
+        [ -x "$APK" ] || { echo "::error::host apk tool missing: $APK"; exit 1; }
+        bad=0
+        for f in "$OUT"/kmods/kmod-*.apk; do
+          dep="$("$APK" adbdump "$f" | grep -o -E ' - kernel=[^ ]+' | head -n 1 | sed 's/^ - //')"
+          if [ -n "$KERNEL_ID" ] && [ "$dep" != "kernel=$KERNEL_ID" ]; then
+            echo "::error::$(basename "$f") depends on ${dep:-<none>} instead of kernel=$KERNEL_ID"
+            bad=1
+          fi
+        done
+        [ "$bad" -eq 0 ] || exit 1
+        for f in "$OUT"/kmods/kmod-*.apk; do
+          "$APK" adbdump "$f" | awk '$1 == "name:" { print $2; exit }'
+        done | sort -u > /tmp/kmod.built
+        for kmod in $EXTRA_KMODS; do
+          grep -q -x -F "$kmod" /tmp/kmod.built || { echo "::error::extra kmod was not built: $kmod"; exit 1; }
+        done
+        missing="$(comm -23 /tmp/kmod.selected /tmp/kmod.built | tr '\n' ' ')"
+        [ -z "$missing" ] || echo "::warning::selected but no apk produced: $missing"
+        real="$(cat build_dir/target-*/linux-*/linux-*/.vermagic 2>/dev/null | head -n 1)"
+        SHORT="$(git rev-parse --short=7 HEAD)"
+        selected="$(wc -l < /tmp/kmod.selected)"
+        {
+          echo "IPQ807X kernel-bound packages (kmod), built by IPQ807X-Kmods workflow"
+          echo "source repo    : $REPO_URL (branch $REPO_BRANCH)"
+          echo "source commit  : $(git rev-parse HEAD)"
+          echo "device config  : ${{ inputs.config_file }} + $GENERAL_CONFIG_FILE"
+          echo "extra kmods    : $EXTRA_KMODS"
+          echo "real identity of this build       : ${real:-unknown}"
+          echo "kernel id written into kmod deps  : ${KERNEL_ID:-<unchanged>}"
+          echo "selected kernel-bound packages: $selected ; apk files in kmods/: $count"
+          echo
+          echo "Install on the router (packages of this build system are unsigned):"
+          echo "  apk adbdump ./kmod-xxx.apk | grep kernel                          # check the dependency"
+          echo "  apk add --simulate --allow-untrusted ./kmod-xxx.apk              # only the kmod may be listed"
+          echo "  apk add --allow-untrusted ./kmod-xxx.apk"
+        } > "$OUT/BUILD-INFO.txt"
+        ( cd "$OUT/kmods" && sha256sum -- *.apk > ../sha256sums )
+        tar -czf "$OUT/IPQ807X-kmods-${SHORT}.tar.gz" -C "$OUT" kmods BUILD-INFO.txt sha256sums
+        ls -la "$OUT" "$OUT/kmods" | head -40
+        cat "$OUT/BUILD-INFO.txt"
+        echo "artifact_name=kmods-${SHORT}" >> "$GITHUB_OUTPUT"
+
+    - name: Upload Artifact(上传产物)
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.collect.outputs.artifact_name }}
+        path: /mnt/out/IPQ807X-kmods-*.tar.gz
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 14
+
+  Release:
+    runs-on: ubuntu-24.04
+    needs: Build
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: ipq807x-kmods-release-${{ github.repository }}
+      cancel-in-progress: false
+
+    steps:
+    - name: Download Artifact(下载产物)
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ needs.Build.outputs.artifact_name }}
+        path: artifacts
+
+    - name: Upload To Release(发布)
+      uses: ncipollo/release-action@v1
+      with:
+        name: IPQ807X-kmods-${{ needs.Build.outputs.short_commit }}
+        allowUpdates: true
+        replacesArtifacts: true
+        artifactErrorsFailBuild: true
+        tag: IPQ807X-kmods-${{ needs.Build.outputs.short_commit }}
+        token: ${{ github.token }}
+        artifacts: artifacts/*
+        body: |
+          **IPQ807X 内核绑定包(kmod)，源码提交 `${{ needs.Build.outputs.short_commit }}`**
+          - 目标内核标识：`${{ inputs.kernel_id }}`（为空表示未改写依赖，以包内 BUILD-INFO.txt 为准）
+          - 设备配置：`${{ inputs.config_file }}`；额外编译：`${{ inputs.extra_kmods }}`
+          - 固件源码：${{ env.REPO_URL }}，分支 `${{ env.REPO_BRANCH }}`
+          - ${{ needs.Build.outputs.version_info }}
+          ### 使用
+          1. 下载并解压：`tar -xzf IPQ807X-kmods-*.tar.gz`，kmod 在 `kmods/` 里。
+          2. 传到路由器后先核对再安装：
+          ```sh
+          apk adbdump ./kmod-xxx.apk | grep kernel
+          apk add --simulate --allow-untrusted ./kmod-xxx.apk
+          apk add --allow-untrusted ./kmod-xxx.apk
+          ```
+          3. 不要安装这里的 `kernel-*.apk`，也不要把这里的 kmod 用在别的内核标识的固件上。
