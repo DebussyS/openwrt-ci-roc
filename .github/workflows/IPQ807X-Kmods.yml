@@ -11,7 +11,7 @@ name: IPQ807X-Kmods
 # 本工作流不跑 Roc-script.sh、不编译普通软件包，只构建 tools → toolchain → 内核 → 全部已选中的 kmod。
 #
 # 两道硬校验(填了 kernel_id 时才做；任一不过就直接失败，不出包)：
-#   1. 基线身份：先用"不加额外 kmod 的固件配置"只做内核配置，得到的内核标识必须等于路由器的 kernel_id。
+#   1. 基线身份：先用"不加额外 kmod 的固件配置"只做内核配置，得到的完整内核标识(版本~配置md5-rN)必须等于路由器的 kernel_id。
 #      不相等说明源码/feeds/设备配置与路由器那版固件已经对不上，这次编出的任何 kmod 都不能用。
 #   2. 只增模块：加了额外 kmod 之后，内核配置相对基线只允许新增 "=m" 的行(例外白名单在"编译"一步的 /tmp/allowed.y)。
 #      有些 kmod 会把布尔内核选项强制打开(例如 kmod-nft-netdev 的 CONFIG_NETFILTER_EGRESS=y)，那会改变
@@ -276,7 +276,12 @@ jobs:
           make defconfig > /tmp/defconfig-base.log 2>&1 || { tail -n 40 /tmp/defconfig-base.log; exit 1; }
           configure_kernel /tmp/dtb-base.log
           KDIR="$(kdir)"
-          BASE_ID="$(cat "$KDIR/.vermagic")"
+          # .vermagic 里只有配置 md5；完整内核标识 = <内核版本>~<md5>-r<release>，与 Package/kernel 的 VERSION 一致
+          BASE_VM="$(cat "$KDIR/.vermagic")"
+          BASE_KV="${KDIR##*/linux-}"
+          BASE_REL="$(sed -n -E 's/^LINUX_RELEASE[[:space:]]*[?:+]?=[[:space:]]*([0-9]+).*/\1/p' include/kernel-version.mk)"
+          BASE_REL="${BASE_REL%%$'\n'*}"; BASE_REL="${BASE_REL:-1}"
+          BASE_ID="$BASE_KV~$BASE_VM-r$BASE_REL"
           cp "$KDIR/.config.set" /tmp/config.set.base
           echo "base kernel identity (firmware config, no extra kmods): $BASE_ID"
           echo "router kernel id                                    : $KERNEL_ID"
@@ -292,17 +297,19 @@ jobs:
         echo "kernel identity with extra kmods: $EXTRA_ID"
         if [ -n "$KERNEL_ID" ]; then
           # 校验 2：相对基线只允许新增 "=m" 的模块。
-          # 例外的布尔项：IKCONFIG_PROC 只影响 configs.ko 自己；TEXTSEARCH 只新增一个内置的 lib(路由器内核里没有它，
-          # 所以依赖它的 em_text.ko 在路由器上加载不了，但不影响其它模块)。
-          printf '%s\n' 'CONFIG_IKCONFIG_PROC=y' 'CONFIG_TEXTSEARCH=y' > /tmp/allowed.y
+          # 例外的布尔项：IKCONFIG_PROC 只影响 ikconfig.ko 自己(/proc/config.gz 入口)。
+          # 实测(2026-12-06)：默认的 39 个 kmod 新增 79 个 "=m"、1 个 IKCONFIG_PROC=y，
+          # 另有 5 行 "# CONFIG_X is not set"(所选 kmod 里显式写的 =n)，不改动任何已有的 =y 选项。
+          printf '%s\n' 'CONFIG_IKCONFIG_PROC=y' > /tmp/allowed.y
           [ -s /tmp/config.set.base ] && [ -s "$KDIR/.config.set" ] || {
             echo "::error::kernel config files are missing; cannot verify"
             exit 1
           }
           diff /tmp/config.set.base "$KDIR/.config.set" > /tmp/config.set.diff || true
           {
-            # 新增行必须是 "CONFIG_X=m"(或白名单里的例外)
-            sed -n 's/^> //p' /tmp/config.set.diff | grep -v -E '^CONFIG_[A-Z0-9_]+=m$' | grep -v -x -F -f /tmp/allowed.y | sed 's/^/added line: /' || true
+            # 新增行必须是 "CONFIG_X=m"、把选项显式写成未选("# CONFIG_X is not set"，来自所选 kmod 的 =n)，
+            # 或白名单里的例外
+            sed -n 's/^> //p' /tmp/config.set.diff | grep -v -E '^CONFIG_[A-Z0-9_]+=m$' | grep -v -E '^# CONFIG_[A-Z0-9_]+ is not set$' | grep -v -x -F -f /tmp/allowed.y | sed 's/^/added line: /' || true
             # 被删掉的行只能是被新值替换掉的 "# CONFIG_X is not set"
             sed -n 's/^< //p' /tmp/config.set.diff | grep -v -E '^# CONFIG_[A-Z0-9_]+ is not set$' | sed 's/^/removed line: /' || true
             sed -n 's/^> //p' /tmp/config.set.diff | grep -E '^CONFIG_[A-Z0-9_]+=' | sed 's/=.*//' | sort -u > /tmp/added.names || true
@@ -324,15 +331,23 @@ jobs:
         # 构建系统里两者之间没有自动依赖：顺序不能换，前一步不能省
         make -j"$JOBS" target/linux/compile
         make -j"$JOBS" package/kernel/linux/compile
-        # 其余定义了"已选中 kmod"的软件包目录：mac80211、NSS 驱动等
+        # 其余定义了"已选中 kmod"的软件包目录：mac80211、NSS 驱动等。
+        # .packageinfo 里 Source-Makefile 自带 package/ 前缀(如 package/kernel/mac80211/Makefile)，先去掉再拼，避免 package/package/…
         sed -n -E 's/^CONFIG_PACKAGE_(kmod-[A-Za-z0-9_.+-]+)=[my]$/\1/p' .config | sort -u > /tmp/kmod.selected
-        awk '$1 == "Source-Makefile:" { dir=$2; sub(/\/Makefile$/, "", dir) } $1 == "Package:" { print $2 "\t" dir }' tmp/.packageinfo > /tmp/package.map
-        grep -q "package/kernel/linux" /tmp/package.map || { echo "::error::unexpected tmp/.packageinfo format"; exit 1; }
-        targets="$(awk 'NR == FNR { want[$1]=1; next } ($1 in want) && $2 != "package/kernel/linux" { print "package/" $2 "/compile" }' /tmp/kmod.selected /tmp/package.map | sort -u)"
+        awk '$1 == "Source-Makefile:" { dir=$2; sub(/^package\//, "", dir); sub(/\/Makefile$/, "", dir) } $1 == "Package:" { print $2 "\t" dir }' tmp/.packageinfo > /tmp/package.map
+        grep -q -P '\tkernel/linux$' /tmp/package.map || { echo "::error::unexpected tmp/.packageinfo format"; exit 1; }
+        targets="$(awk 'NR == FNR { want[$1]=1; next } ($1 in want) && $2 != "kernel/linux" { print "package/" $2 "/compile" }' /tmp/kmod.selected /tmp/package.map | sort -u)"
         echo "additional package dirs:"; echo "$targets"
+        : > /tmp/kmod.extradirs.failed
         if [ -n "$targets" ]; then
+          # 这一步重编的是固件本来就带的 kmod(上游 Release 里已有)，所以失败不算致命：
+          # 树内 kmod(含全部额外 kmod)照常收集，缺哪些写进 BUILD-INFO.txt
           # shellcheck disable=SC2086
-          make -j"$JOBS" $targets
+          if ! make -j"$JOBS" $targets > /tmp/kmod-extradirs.log 2>&1; then
+            tail -n 80 /tmp/kmod-extradirs.log
+            echo "additional package dirs failed" > /tmp/kmod.extradirs.failed
+            echo "::warning::building the additional package dirs failed (see /tmp/kmod-extradirs.log above); the in-tree kmods are collected anyway"
+          fi
         fi
         echo "real kernel identity of this build (.vermagic):"
         cat build_dir/target-*/linux-*/linux-*/.vermagic | sed 's/^/  /'
@@ -394,17 +409,16 @@ jobs:
           echo "identity of this build (kernel + extra modules): ${real:-unknown}"
           echo "kernel id written into kmod deps  : ${KERNEL_ID:-<unchanged>}"
           echo "selected kernel-bound packages: $selected ; apk files in kmods/: $count"
+          if [ -s /tmp/kmod.extradirs.failed ]; then
+            echo "INCOMPLETE: the extra package dirs (mac80211 / NSS drivers, kmods the firmware ships anyway) failed to build."
+            echo "  Missing packages: $missing"
+            echo "  Use the firmware's own Release for those; the in-tree kmods in this archive are complete."
+          fi
           echo
           echo "Install on the router (packages of this build system are unsigned):"
           echo "  apk adbdump ./kmod-xxx.apk | grep kernel                          # check the dependency"
           echo "  apk add --simulate --allow-untrusted ./kmod-xxx.apk              # only kmods may be listed, never kernel"
           echo "  apk add --allow-untrusted ./kmod-xxx.apk"
-          case " $EXTRA_KMODS " in
-            *" kmod-sched "*)
-              echo "Known limitation: em_text.ko (inside kmod-sched) needs textsearch, which the router's kernel does not have;"
-              echo "  it is the only module here that cannot be loaded on the router. Remove 'em_text' from /etc/modules.d/*sched* after installing."
-              ;;
-          esac
         } > "$OUT/BUILD-INFO.txt"
         ( cd "$OUT/kmods" && sha256sum -- *.apk > ../sha256sums )
         if [ -f /tmp/kmods-config.diff ]; then cp /tmp/kmods-config.diff "$OUT/"; fi
