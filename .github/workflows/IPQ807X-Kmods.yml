@@ -13,7 +13,7 @@ name: IPQ807X-Kmods
 # 两道硬校验(填了 kernel_id 时才做；任一不过就直接失败，不出包)：
 #   1. 基线身份：先用"不加额外 kmod 的固件配置"只做内核配置，得到的内核标识必须等于路由器的 kernel_id。
 #      不相等说明源码/feeds/设备配置与路由器那版固件已经对不上，这次编出的任何 kmod 都不能用。
-#   2. 只增模块：加了额外 kmod 之后，内核配置相对基线只允许新增 "=m" 的行(见 ALLOW_FORCED_Y 的例外)。
+#   2. 只增模块：加了额外 kmod 之后，内核配置相对基线只允许新增 "=m" 的行(例外白名单在"编译"一步的 /tmp/allowed.y)。
 #      有些 kmod 会把布尔内核选项强制打开(例如 kmod-nft-netdev 的 CONFIG_NETFILTER_EGRESS=y)，那会改变
 #      内核内置结构体的布局，让同一次构建出来的所有模块都与路由器上正在运行的内核不兼容。这类 kmod 不能选。
 
@@ -319,7 +319,10 @@ jobs:
           fi
           cp /tmp/config.set.diff /tmp/kmods-config.diff
         fi
-        # 内核本体 + 树内全部 kmod。先单独跑完，后面的 kmod 都以它为编译基础
+        # 树内模块由 target/linux/compile 编译(Kernel/CompileModules: make Image modules，产出 .ko、
+        # Module.symvers、modules.builtin)。package/kernel/linux/compile 只是把已编好的 .ko 打成 apk，
+        # 构建系统里两者之间没有自动依赖：顺序不能换，前一步不能省
+        make -j"$JOBS" target/linux/compile
         make -j"$JOBS" package/kernel/linux/compile
         # 其余定义了"已选中 kmod"的软件包目录：mac80211、NSS 驱动等
         sed -n -E 's/^CONFIG_PACKAGE_(kmod-[A-Za-z0-9_.+-]+)=[my]$/\1/p' .config | sort -u > /tmp/kmod.selected
@@ -373,7 +376,9 @@ jobs:
         done
         missing="$(comm -23 /tmp/kmod.selected /tmp/kmod.built | tr '\n' ' ')"
         [ -z "$missing" ] || echo "::warning::selected but no apk produced: $missing"
-        real="$(cat build_dir/target-*/linux-*/linux-*/.vermagic 2>/dev/null | head -n 1)"
+        # 用数组取第一个，不用 "cat 多个文件 | head"(pipefail 下可能 SIGPIPE)
+        vermagic_files=(build_dir/target-*/linux-*/linux-*/.vermagic)
+        real="$(cat "${vermagic_files[0]}" 2>/dev/null || true)"
         SHORT="$(git rev-parse --short=7 HEAD)"
         selected="$(wc -l < /tmp/kmod.selected)"
         newmods="$(sed -n 's/^> CONFIG_\([A-Z0-9_]*\)=m$/\1/p' /tmp/kmods-config.diff 2>/dev/null | sort -u | wc -l)"
