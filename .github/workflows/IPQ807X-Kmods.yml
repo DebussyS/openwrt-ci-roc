@@ -434,6 +434,19 @@ jobs:
         cat build_dir/target-*/linux-*/linux-*/.vermagic | sed 's/^/  /'
         df -hT /mnt
 
+    # 工具链和主机工具编译完成才保存：编到一半的 staging_dir 带着不完整的时间戳，恢复后 make 会误以为已完成
+    - name: Check Staging State(检查工具链是否编完)
+      id: staging-state
+      if: (!cancelled())
+      run: |
+        cd "$OPENWRT_PATH"
+        complete=false
+        if ls staging_dir/host/stamp/.tools_compile* >/dev/null 2>&1 && ls staging_dir/toolchain-*/stamp/.toolchain_compile >/dev/null 2>&1; then
+          complete=true
+        fi
+        echo "complete=$complete" >> "$GITHUB_OUTPUT"
+        echo "staging complete: $complete"
+
     - name: Save Ccache(保存编译缓存)
       if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v4
@@ -442,7 +455,7 @@ jobs:
         path: ${{ env.OPENWRT_PATH }}/.ccache
 
     - name: Save Staging Directory(保存工具链缓存)
-      if: ${{ !cancelled() && steps.staging-restore.outputs.cache-hit != 'true' }}
+      if: ${{ !cancelled() && steps.staging-restore.outputs.cache-hit != 'true' && steps.staging-state.outputs.complete == 'true' }}
       uses: actions/cache/save@v4
       with:
         key: ${{ env.STAGING_KEY }}
